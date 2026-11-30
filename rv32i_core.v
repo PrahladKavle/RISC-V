@@ -1,14 +1,25 @@
 // Datapath and control logic
 
 module rv32i_core #(
-    parameter INIT_FILE = "program.hex"
+    parameter INIT_FILE = "program.hex",
+    parameter DATA_INIT_FILE = "",
+    parameter IMEM_DEPTH = 16384,
+    parameter IMEM_ADDR_WIDTH = 14,
+    parameter DMEM_DEPTH = 16384,
+    parameter DMEM_ADDR_WIDTH = 14,
+    parameter [31:0] DMEM_BASE_ADDR = 32'h00010000
 ) (
     input wire clk,
     input wire rst,
 
     output wire [31:0] pc_debug,
     output wire [31:0] instruction_debug,
-    output wire [31:0] alu_result_debug
+    output wire [31:0] alu_result_debug,
+    output wire tohost_write,
+    output wire [31:0] tohost_data,
+    output wire data_mem_write_event,
+    output wire [31:0] data_mem_write_addr,
+    output wire [31:0] data_mem_write_data
 );
 
     // PC signals
@@ -27,7 +38,7 @@ module rv32i_core #(
     wire [6:0] funct7;
 
     // Control signals
-    wire [2:0] alu_ctrl;
+    wire [3:0] alu_ctrl;
     wire reg_write;
     wire mem_write;
     wire mem_read;
@@ -35,7 +46,7 @@ module rv32i_core #(
     wire mem_to_reg;
     wire branch;
     wire jump;
-    wire [1:0] imm_sel;
+    wire [2:0] imm_sel;
 
     // Register-file signals
     wire [31:0] rs1_data;
@@ -63,6 +74,26 @@ module rv32i_core #(
     // JAL
     wire [31:0] jal_target; // jal_target = pc + immediate 
 
+    // Load and Store Functions
+    wire [1:0] mem_size;
+    wire load_unsigned;
+
+    // jump and link register
+    wire jalr;
+    wire [31:0] jalr_target;
+    // load upper immediate
+    wire lui;
+    
+    // add upper immediate to pc
+    wire auipc;
+    wire [31:0] auipc_result;
+
+    wire [11:0] system_imm;
+    wire trap;
+    wire breakpoint;
+
+    reg branch_condition;
+
     // Extract fields from the current instruction
     assign opcode = instruction[6:0];
     assign rd     = instruction[11:7];
@@ -80,17 +111,43 @@ module rv32i_core #(
     // BEQ
     assign pc_plus_4 = pc + 32'd4;
     assign branch_target = pc + immediate;
-    assign branch_taken = branch && alu_zero;
+
+    always @(*) begin
+        case (funct3)
+            3'b000: branch_condition = alu_zero;   // BEQ
+            3'b001: branch_condition = !alu_zero;  // BNE
+            3'b100: branch_condition = !alu_zero;  // BLT
+            3'b101: branch_condition = alu_zero;   // BGE
+            3'b110: branch_condition = !alu_zero;  // BLTU
+            3'b111: branch_condition = alu_zero;   // BGEU
+            default: branch_condition = 1'b0;
+        endcase
+    end
+
+    assign branch_taken = branch && branch_condition;
 
     // JAL
     assign jal_target = pc + immediate;
 
+    // JALR
+    assign jalr_target = {alu_result[31:1], 1'b0};
+
+    // AUIPC
+    assign auipc_result = pc + immediate;
+
+    // System instructions
+    assign system_imm = instruction[31:20];
+
     assign writeback_data =
     jump       ? pc_plus_4 :
+    lui        ? immediate :
+    auipc      ? auipc_result :
     mem_to_reg ? memory_read_data :
                  alu_result;
 
     assign next_pc =
+    trap         ? pc :
+    jalr         ? jalr_target :
     jump         ? jal_target :
     branch_taken ? branch_target :
                    pc_plus_4;
@@ -105,6 +162,8 @@ module rv32i_core #(
 
     // Instruction memory instance
     instruction_memory #(
+        .DEPTH(IMEM_DEPTH),
+        .ADDR_WIDTH(IMEM_ADDR_WIDTH),
         .INIT_FILE(INIT_FILE)
     ) instruction_mem (
         .addr(pc),
@@ -124,7 +183,15 @@ module rv32i_core #(
         .mem_to_reg(mem_to_reg),
         .branch(branch),
         .jump(jump),
-        .imm_sel(imm_sel)
+        .imm_sel(imm_sel),
+        .mem_size(mem_size),
+        .load_unsigned(load_unsigned),
+        .jalr(jalr),
+        .lui(lui),
+        .auipc(auipc),
+        .trap(trap),
+        .breakpoint(breakpoint),
+        .system_imm(system_imm)
     );
 
     // Register-file instance
@@ -156,13 +223,25 @@ module rv32i_core #(
     );
 
     // Data memory instance
-    data_memory data_mem (
+    data_memory #(
+    .DEPTH(DMEM_DEPTH),
+    .ADDR_WIDTH(DMEM_ADDR_WIDTH),
+    .BASE_ADDR(DMEM_BASE_ADDR),
+    .INIT_FILE(DATA_INIT_FILE)
+    ) data_mem (
     .clk(clk),
     .addr(alu_result),
     .w_data(rs2_data),
     .w_en(data_memory_write_enable),
     .r_en(mem_read),
-    .r_data(memory_read_data)
+    .mem_size(mem_size),
+    .load_unsigned(load_unsigned),
+    .r_data(memory_read_data),
+    .tohost_write(tohost_write),
+    .tohost_data(tohost_data),
+    .mem_write_event(data_mem_write_event),
+    .mem_write_addr(data_mem_write_addr),
+    .mem_write_data(data_mem_write_data)
     );
     
     // Optional signals exposed for waveform debugging
